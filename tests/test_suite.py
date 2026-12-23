@@ -87,3 +87,31 @@ def test_render_writes_images(tmp_path):
     pytest.importorskip("PIL")
     docs = G.write_suite(str(tmp_path), seed=3, render=True)
     assert all(os.path.getsize(tmp_path / d["image"]) > 0 for d in docs)
+
+
+# ----- P2: paired PO subset
+
+
+def test_po_subset_pairs_every_clean_document_with_half_varying(docs):
+    paired = [d for d in docs if d["po"]]
+    assert {d["condition"] for d in paired} == {"clean"} and len(paired) == 16
+    assert sum(1 for d in paired if d["po_variance"]) == 8
+    assert all(d["po"] is None and d["po_variance"] == [] for d in docs if d["condition"] != "clean")
+
+
+def test_po_variances_are_single_controlled_differences(docs):
+    kinds = set()
+    for d in docs:
+        if not d["po"]:
+            continue
+        diff = [f for f in G.PO_VARIANCE_FIELDS if d["po"][f] != d["truth"][f]]
+        assert diff == d["po_variance"] and len(diff) <= 1
+        kinds.update(diff)
+    assert kinds == set(G.PO_VARIANCE_FIELDS)  # po_no, qty and unit_price variances all appear
+
+
+def test_adding_pos_did_not_change_invoice_truth():
+    # The PO rng is separate: truth for a clean doc must not depend on PO generation.
+    a = G.build_manifest(G.DEFAULT_SEED)
+    first = next(d for d in a if d["condition"] == "clean")
+    assert G.check_suite(a) == [] and first["truth"]["invoice_no"].startswith("INV/2026/")

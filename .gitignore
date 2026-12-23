@@ -6,3 +6,6 @@ data/suite/
 plots/
 crops/
 .env
+suite/
+artifacts/
+.ruff_cache/

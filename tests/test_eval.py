@@ -295,3 +295,161 @@ def test_cache_without_rereads_is_reported_not_silently_accepted(suite, tmp_path
     run_cli("--dataset", suite, "--split", "calibration", "--from-cache", str(cache), "--out", str(out))
     assert json.loads(out.read_text())["meta"]["rereads_missing"] > 0
     assert "crop re-read that is not in the cache" in capsys.readouterr().out
+
+
+# ----- P2: calibration
+
+
+def toy_records(config, *_):
+    """10 fields: 6 right at conf 0.9, 2 wrong at conf 0.4 (accepted unless gated out), 2 always review."""
+    t = config.t_review
+    out = []
+    for conf, correct in [(0.9, True)] * 6 + [(0.4, False)] * 2:
+        out.append({"status": "accept" if conf >= t else "send_for_review", "correct": correct,
+                    "bad": not correct, "condition": "clean", "conf": conf})
+    out += [{"status": "send_for_review", "correct": False, "bad": True, "condition": "clean", "conf": 0.9}] * 2
+    return out
+
+
+@pytest.fixture
+def toy(monkeypatch):
+    monkeypatch.setattr(ev, "_tier_records", lambda docs, preds, config, tier: toy_records(config))
+    return [{"doc_id": "x"}], {"x": {}}
+
+
+def test_calibrate_picks_highest_coverage_meeting_target_ties_to_highest_threshold(toy):
+    docs, preds = toy
+    cal = ev.calibrate(docs, preds, ev.Config())
+    sel = cal["selected"]
+    assert cal["target_met"] is True and cal["warning"] is None
+    assert sel["silent_error_rate"] == 0.0 and sel["coverage"] == pytest.approx(0.6)
+    assert sel["t_review"] == 0.9  # same coverage for 0.41..0.90, most conservative end chosen
+    assert len(cal["sweep"]) == 101
+    # Thresholds at or below 0.40 keep the two wrong fields, so they miss the 1% target.
+    assert all(p["silent_error_rate"] > 0.01 for p in cal["sweep"] if p["t_review"] <= 0.4)
+
+
+def test_calibrate_fallback_when_target_unreachable_logs_and_keeps_coverage_floor(toy):
+    docs, preds = toy
+    cal = ev.calibrate(docs, preds, ev.Config(), target_ser=-0.01, min_coverage=0.5)
+    assert cal["target_met"] is False and "not reachable with coverage >= 50%" in cal["warning"]
+    assert cal["selected"]["coverage"] >= 0.5 and cal["selected"]["silent_error_rate"] == 0.0
+    nofloor = ev.calibrate(docs, preds, ev.Config(), target_ser=-0.01, min_coverage=0.95)
+    assert nofloor["target_met"] is False and "at any coverage" in nofloor["warning"]
+
+
+def test_calibrate_with_nothing_accepted_is_an_error(monkeypatch):
+    monkeypatch.setattr(ev, "_tier_records", lambda *a: [{"status": "abstain", "correct": False, "bad": True, "condition": "c", "conf": 0.9}])
+    with pytest.raises(ev.EvalError, match="nothing to calibrate"):
+        ev.calibrate([{"doc_id": "x"}], {"x": {}}, ev.Config())
+
+
+def test_wilson_upper_bound():
+    assert ev.wilson_upper(0, 0) is None
+    assert 0.03 < ev.wilson_upper(0, 100) < 0.04
+    assert ev.wilson_upper(5, 10) > 0.5
+
+
+def test_calibrate_flag_writes_frozen_file_that_thresholds_reads(suite, tmp_path, capsys):
+    cache, frozen = tmp_path / "caches" / "cal.json", tmp_path / "config" / "calibrated_thresholds.json"
+    assert run_cli("--dataset", suite, "--split", "calibration", "--cache-preds", str(cache),
+                   "--calibrate", "--calibration-out", str(frozen)) == 0
+    text = capsys.readouterr().out
+    assert "CALIBRATION" in text and "frozen thresholds written" in text
+    data = json.loads(frozen.read_text())
+    assert data["calibration"]["split"] == "calibration" and data["calibration"]["mode"] == "mock"
+    assert data["config"]["t_review"] == data["calibration"]["selected"]["t_review"]
+    # Same cache, calibrate again from cache: identical selection (deterministic).
+    again = tmp_path / "again.json"
+    run_cli("--dataset", suite, "--split", "calibration", "--from-cache", str(cache), "--calibrate", "--calibration-out", str(again))
+    assert json.loads(again.read_text()) == data
+    # The test split now runs with the frozen thresholds and no --frozen-defaults.
+    out = tmp_path / "test.json"
+    assert run_cli("--dataset", suite, "--split", "test", "--thresholds", str(frozen), "--out", str(out)) == 0
+    assert json.loads(out.read_text())["meta"]["config"]["t_review"] == data["config"]["t_review"]
+
+
+def test_calibrate_refuses_dev_and_test_and_thresholds_combo(suite, tmp_path, capsys):
+    for split in ("dev", "test"):
+        assert run_cli("--dataset", suite, "--split", split, "--calibrate", "--frozen-defaults",
+                       "--calibration-out", str(tmp_path / "x.json")) == 2
+        assert "only works on the calibration split" in capsys.readouterr().err
+    assert not (tmp_path / "x.json").exists()
+    assert run_cli("--dataset", suite, "--split", "calibration", "--calibrate", "--thresholds", "t.json") == 2
+
+
+def test_thresholds_fitted_on_test_or_dev_are_refused(suite, tmp_path, capsys):
+    for split in ("test", "dev"):
+        f = tmp_path / f"{split}.json"
+        f.write_text(json.dumps({"config": {"t_review": 0.5}, "calibration": {"split": split}}))
+        assert run_cli("--dataset", suite, "--split", "test", "--thresholds", str(f)) == 2
+        assert "calibration" in capsys.readouterr().err
+
+
+def test_mock_calibrated_thresholds_warn_on_real_runs(tmp_path, capsys):
+    f = tmp_path / "t.json"
+    f.write_text(json.dumps({"config": {}, "calibration": {"split": "calibration", "mode": "mock"}}))
+    ev.load_thresholds(str(f), "test", eval_mode="real")
+    assert "MOCK data" in capsys.readouterr().err
+    ev.load_thresholds(str(f), "test", eval_mode="mock")
+    assert capsys.readouterr().err == ""
+
+
+# ----- P2: paired PO subset
+
+
+def test_po_variance_is_detected_exactly_and_reported_separately(suite, tmp_path, capsys):
+    for split in ("dev", "calibration"):
+        out = tmp_path / f"{split}.json"
+        run_cli("--dataset", suite, "--split", split, "--out", str(out))
+        po = json.loads(out.read_text())["po_variance"]
+        docs = G.load_manifest(suite, split)
+        assert po["paired_docs"] == sum(1 for d in docs if d["po"])
+        assert po["docs_with_variance"] == sum(1 for d in docs if d["po_variance"]) > 0
+        assert po["variance_detected"] == po["docs_with_variance"]
+        assert po["missed"] == 0 and po["false_alarms"] == 0 and po["escalated_fields"] == 0
+    assert "PO pairing:" in capsys.readouterr().out
+
+
+def test_po_variance_never_changes_silent_error_metrics(suite, tmp_path):
+    base = tmp_path / "b.json"
+    run_cli("--dataset", suite, "--split", "calibration", "--out", str(base))
+    docs = G.load_manifest(suite, "calibration")
+    cache = tmp_path / "p.json"
+    run_cli("--dataset", suite, "--split", "calibration", "--cache-preds", str(cache))
+    stripped = json.loads(cache.read_text())
+    # Same predictions scored without any paired PO: the tiers must be identical.
+    preds = stripped["preds"]
+    no_po = [{**d, "po": None} for d in docs]
+    cfg = ev.Config()
+    assert ev.evaluate(no_po, preds, cfg) == ev.evaluate(docs, preds, cfg)
+
+
+def test_po_escalation_flag_is_optional_and_counted(suite, tmp_path):
+    frozen = tmp_path / "t.json"
+    frozen.write_text(json.dumps({"config": {"po_variance_to_review": True}}))
+    out = tmp_path / "r.json"
+    run_cli("--dataset", suite, "--split", "calibration", "--thresholds", str(frozen), "--out", str(out))
+    assert json.loads(out.read_text())["po_variance"]["escalated_fields"] > 0
+
+
+# ----- P2: small fixes
+
+
+def test_cache_preds_creates_missing_parent_directories(suite, tmp_path):
+    cache = tmp_path / "a" / "b" / "c" / "p.json"
+    assert run_cli("--dataset", suite, "--split", "dev", "--cache-preds", str(cache)) == 0
+    assert cache.exists()
+    ev.save_cache(str(tmp_path / "bare.json"), {}, {})  # no directory component also works
+
+
+def test_progress_line_per_document(suite, capsys):
+    run_cli("--dataset", suite, "--split", "dev")
+    out = capsys.readouterr().out
+    assert "[1/20] doc_" in out and "[20/20] doc_" in out
+
+
+def test_gitignore_has_required_entries():
+    lines = set(open(os.path.join(os.path.dirname(__file__), "..", ".gitignore")).read().split())
+    assert {"__pycache__/", "*.pyc", ".pytest_cache/", "caches/", "data/suite/", "plots/", "crops/", ".env",
+            "suite/", "artifacts/", ".ruff_cache/"} <= lines

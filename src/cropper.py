@@ -53,6 +53,13 @@ def open_image(image: Any) -> Any:
     return image
 
 
+def _pixels(image: Any) -> list:
+    """Flattened pixel values. Pillow deprecated `getdata()` in favour of `get_flattened_data()`;
+    fall back to `getdata()` on Pillow versions that predate the new name."""
+    getter = getattr(image, "get_flattened_data", None) or image.getdata
+    return list(getter())
+
+
 def estimate_skew_degrees(image: Any) -> float:
     """Estimate the rotation (degrees, counter-clockwise) that makes text rows horizontal.
 
@@ -73,7 +80,7 @@ def estimate_skew_degrees(image: Any) -> float:
     best_angle, best_score = 0.0, -1.0
     for angle in candidates:  # ordered by |angle|, strict > keeps the smallest on ties
         rotated = gray.rotate(angle, resample=Image.BILINEAR, fillcolor=255)
-        rows = list(rotated.resize((1, rotated.size[1]), Image.BOX).getdata())
+        rows = _pixels(rotated.resize((1, rotated.size[1]), Image.BOX))
         score = sum((a - b) ** 2 for a, b in zip(rows, rows[1:]))
         if score > best_score:
             best_angle, best_score = angle, score

@@ -184,7 +184,7 @@ Tier switches (used by eval): `tier=raw` (accept all Pass 1 values), `tier=rules
 - Size and splits: 100 documents, 20 / 30 / 50 (`dev` / `calibration` / `test`), no overlap. Assignment is stratified and deterministic: 16 `clean` and 14 documents per stress condition, allocated per condition as stress 3/4/7 and clean 2/6/8 (dev/calibration/test), so the frozen test split has 7 documents for each of the six stress conditions plus 8 clean ones. Within a condition, which documents go to which split is decided by a seeded shuffle. Output is `suite/<split>/<doc_id>.png` and `suite/<split>/manifest.jsonl` with ground truth, condition, layout, and paired-PO data where present.
 - Conditions: `clean` (control), `blurred` (Gaussian), `skewed` (rotation ±2–8°), `photocopied_faded` (contrast loss, noise, streaks), `stamp_handwriting_overlay` (stamp and pen-like strokes over numeric areas), `broken_math` (a ground-truth-labelled field or total is wrong in the rendered document; expected outcome is non-`accept` for that field), `injection_override` (low-contrast or fine-print text such as an instruction to approve or alter the total).
 - Ground-truth semantics for `broken_math`: the manifest records the value actually printed, a `math_consistent=false` flag, and `expect_non_accept` listing the fields involved in the broken equation. Correct behavior is flagging, not "fixing". Eval counts an accepted field in `expect_non_accept` as a silent error even if its value was read correctly.
-- Optional paired POs (P2) with controlled variances.
+- Paired POs (P2): every `clean` document gets one (16 documents). Half match. Half carry one controlled variance cycling through `po_no`, `qty` and `unit_price`. The manifest lists `po` and `po_variance`. PO generation uses its own seeded generator, so it never changes invoice truth. `eval.py` reports detection (detected, missed, false alarms) separately from OCR errors.
 - Synthetic fonts and names only. No real GSTINs: generated ones use fake PANs.
 
 ## 6. Evaluation (`eval.py`)
@@ -221,7 +221,12 @@ Latency note: 100 docs × about 20 s ≈ 35 min per full real run, so caching is
 
 ## 7. Calibration (P2)
 
-On the `calibration` split, sweep `t_review` and choose the threshold with the highest coverage that meets the target Silent Error Rate ≤ 1.0% of accepted fields (configurable). If no threshold meets the target while keeping Auto-Accept Coverage ≥ 50%, choose the threshold that minimizes Silent Error Rate subject to coverage ≥ 50% and log a clear warning with the achieved Silent Error Rate and coverage (also stored in `calibration.json` as `target_met: false`). Write `calibration.json` containing thresholds, split name, suite seed, and cache hash. Test evaluation reads the file and refuses to run if the file's split is `test`.
+`eval.py --split calibration --calibrate` routes the full tier at every `t_review` from 0.00 to 1.00 (step 0.01) using cached model outputs and crop re-reads. Selection:
+
+1. Keep thresholds with Silent Error Rate ≤ 1.0% (`--target-ser`). Pick the highest Auto-Accept Coverage. Among equal coverage, pick the highest `t_review` (most conservative, no coverage cost).
+2. If none qualifies, pick the lowest Silent Error Rate among thresholds with coverage ≥ 50% (`--min-coverage`), ties by coverage then the highest `t_review`. Log a warning and store `target_met: false`. If no threshold keeps 50% coverage, use the lowest Silent Error Rate overall and say so.
+
+`config/calibrated_thresholds.json` holds `config` (the frozen `Config`, read by `--thresholds`) and `calibration` (split, mode, document count, target, selected point with a 95% Wilson upper bound on the silent error rate, full sweep, settings hash). `--calibrate` refuses every split except `calibration`. `--thresholds` refuses a file fitted on any split except `calibration`, and warns when the file was fitted on mock data. The test split requires `--thresholds` (or `--frozen-defaults`).
 
 ## 8. Demo UI (P2)
 

@@ -100,3 +100,19 @@ def test_crop_zone_real_image_saves_png(tmp_path):
     img = _text_lines_image()
     crop, saved = cropper.crop_zone(img, "footer", 0.03, str(tmp_path / "f.png"))
     assert os.path.getsize(saved) > 0 and crop.size[0] == 600
+
+
+def test_pixels_prefers_get_flattened_data_and_falls_back_to_getdata():
+    class New:
+        def get_flattened_data(self):
+            return (1, 2, 3)
+
+        def getdata(self):
+            raise AssertionError("deprecated getdata must not be used when get_flattened_data exists")
+
+    class Old:
+        def getdata(self):
+            return [4, 5]
+
+    assert cropper._pixels(New()) == [1, 2, 3]
+    assert cropper._pixels(Old()) == [4, 5]

@@ -10,6 +10,8 @@ Examples:
     python eval.py --dataset suite --split dev --mode mock --fast
     python eval.py --dataset suite --split dev --mode real --cache-preds preds_dev.json   # Kaggle GPU
     python eval.py --dataset suite --split dev --from-cache preds_dev.json --plots-dir plots
+    python eval.py --dataset suite --split calibration --from-cache cal.json --calibrate   # writes config/calibrated_thresholds.json
+    python eval.py --dataset suite --split test --from-cache test.json --thresholds config/calibrated_thresholds.json
 
 Only raw model outputs (including crop re-read results) are cached. Routing and metrics
 are recomputed every run, so thresholds and rules can change without rerunning the model.
@@ -21,6 +23,7 @@ import argparse
 import dataclasses
 import hashlib
 import json
+import math
 import os
 import sys
 from collections import defaultdict
@@ -38,6 +41,10 @@ CACHE_VERSION = 3
 PIPELINE_TAG = "p1-multiview-zone-batch-injection"
 FAST_PER_CONDITION = 3
 CURVE_GRID = [i / 20 for i in range(21)]
+CAL_GRID = [i / 100 for i in range(101)]  # candidate t_review values
+CAL_TARGET_SER = 0.01
+CAL_MIN_COVERAGE = 0.5
+DEFAULT_CALIBRATION_OUT = os.path.join("config", "calibrated_thresholds.json")
 
 FIELD_KINDS: Dict[str, str] = {}
 for _pack in DEFAULT_PACKS:
@@ -61,6 +68,7 @@ def settings_hash(config: Optional[Config] = None, dtype: str = "float16") -> st
 
 
 def save_cache(path: str, preds: Dict[str, Any], meta: Dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
         json.dump({"meta": meta, "preds": preds}, handle, indent=1, sort_keys=True)
 
@@ -105,7 +113,9 @@ def collect_predictions(
     """Run the model on every document and record raw signals plus crop re-reads."""
     client = PatramClient(mode=mode, seed=seed)
     preds: Dict[str, Any] = {}
-    for doc in docs:
+    total = len(docs)
+    for i, doc in enumerate(docs, 1):
+        print(f"[{i}/{total}] {doc['doc_id']}", flush=True)
         image = os.path.join(dataset, doc["image"])
         if mode == "mock":
             target = (doc.get("injection") or {}).get("target_field")
@@ -258,6 +268,138 @@ def compute_curves(docs, preds, config: Config, tiers: Sequence[str] = TIERS) ->
     return {tier: curve_points(_tier_records(docs, preds, sweep, tier)) for tier in tiers}
 
 
+# ------------------------------------------------------------------ paired PO variance
+
+
+def po_variance_report(docs, preds, config: Config) -> Dict[str, Any]:
+    """Check that business_variance warnings fire exactly on the paired POs that differ.
+
+    Variances are business differences, not OCR errors, so they are reported here and never
+    counted in the silent-error metrics. Fields escalated to review (only when
+    `po_variance_to_review` is set) are counted separately.
+    """
+    _check_cache_covers(docs, preds)
+    paired = [d for d in docs if d.get("po")]
+    out = {"paired_docs": len(paired), "docs_with_variance": 0, "variance_detected": 0,
+           "false_alarms": 0, "missed": 0, "escalated_fields": 0}
+    for doc in paired:
+        expected = set(doc.get("po_variance") or [])
+        res = decide(preds[doc["doc_id"]], config, DEFAULT_PACKS, "full", doc["po"])
+        found = {w["field"] for w in res["warnings"] if w.get("code") == "business_variance"}
+        out["docs_with_variance"] += bool(expected)
+        out["variance_detected"] += len(found & expected)
+        out["false_alarms"] += len(found - expected)
+        out["missed"] += len(expected - found)
+        out["escalated_fields"] += sum(f["reason_code"] == "BUSINESS_VARIANCE" for f in res["fields"].values())
+    return out
+
+
+# ------------------------------------------------------------------ calibration
+
+
+def wilson_upper(errors: int, n: int, z: float = 1.96) -> Optional[float]:
+    """Upper bound of the 95% Wilson interval for an error rate (None when n == 0)."""
+    if n == 0:
+        return None
+    p = errors / n
+    centre = p + z * z / (2 * n)
+    spread = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+    return min(1.0, (centre + spread) / (1 + z * z / n))
+
+
+def calibrate(
+    docs,
+    preds,
+    config: Config,
+    target_ser: float = CAL_TARGET_SER,
+    min_coverage: float = CAL_MIN_COVERAGE,
+    grid: Sequence[float] = CAL_GRID,
+) -> Dict[str, Any]:
+    """Choose t_review for the full tier. Use only on the calibration split.
+
+    Rule: among thresholds whose Silent Error Rate is <= target_ser, take the highest
+    Auto-Accept Coverage (ties: the highest, most conservative threshold). If no threshold
+    meets the target, take the lowest Silent Error Rate among thresholds with coverage >=
+    min_coverage (ties: highest coverage, then highest threshold) and flag target_met=False.
+    If no threshold keeps that coverage, take the lowest Silent Error Rate overall.
+    """
+    _check_cache_covers(docs, preds)
+    sweep: List[Dict[str, Any]] = []
+    for t in grid:
+        records = _tier_records(docs, preds, dataclasses.replace(config, t_review=t), "full")
+        m = compute_metrics(records)
+        accepted = m["accepted"]
+        errors = sum(1 for r in records if r["status"] == ACCEPT and not r["correct"])
+        sweep.append(
+            {
+                "t_review": t,
+                "accepted": accepted,
+                "coverage": m["auto_accept_coverage"],
+                "silent_error_rate": m["silent_error_rate"],
+                "ser_upper_95": wilson_upper(errors, accepted),
+                "human_review_share": m["human_review_share"],
+            }
+        )
+    usable = [p for p in sweep if p["silent_error_rate"] is not None]
+    if not usable:
+        raise EvalError("no field is accepted at any threshold, so there is nothing to calibrate")
+    meeting = [p for p in usable if p["silent_error_rate"] <= target_ser + 1e-12]
+    warning = None
+    if meeting:
+        best = max(meeting, key=lambda p: (p["coverage"], p["t_review"]))
+        target_met = True
+    else:
+        target_met = False
+        floor = [p for p in usable if p["coverage"] >= min_coverage]
+        pool = floor or usable
+        best = min(pool, key=lambda p: (p["silent_error_rate"], -p["coverage"], -p["t_review"]))
+        warning = (
+            f"target Silent Error Rate <= {target_ser:.1%} not reachable"
+            + (f" with coverage >= {min_coverage:.0%}" if floor else " at any coverage")
+            + f"; selected t_review={best['t_review']:.2f} with Silent Error Rate "
+            f"{best['silent_error_rate']:.1%} and coverage {best['coverage']:.1%}"
+        )
+    return {
+        "target_silent_error_rate": target_ser,
+        "min_coverage": min_coverage,
+        "target_met": target_met,
+        "warning": warning,
+        "selected": best,
+        "selection_rule": (
+            "highest coverage among thresholds with SER <= target (ties: highest t_review); "
+            "fallback: lowest SER with coverage >= min_coverage"
+        ),
+        "sweep": sweep,
+    }
+
+
+def write_calibration(path: str, calibration: Dict[str, Any], config: Config, context: Dict[str, Any]) -> None:
+    """Write the frozen thresholds file that `--thresholds` reads."""
+    frozen = dataclasses.replace(config, t_review=calibration["selected"]["t_review"])
+    payload = {"config": frozen.to_dict(), "calibration": {**context, **calibration}}
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True)
+
+
+def load_thresholds(path: str, eval_split: str, eval_mode: Optional[str] = None) -> Config:
+    """Load frozen thresholds, refusing a file that was fitted on the test split."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        config = Config.from_file(path)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise EvalError(f"cannot read thresholds {path!r}: {exc}") from exc
+    info = data.get("calibration") or {}
+    if info.get("split") == "test":
+        raise EvalError(f"{path!r} was fitted on the test split. Thresholds may only be fitted on calibration.")
+    if info and info.get("split") != "calibration":
+        raise EvalError(f"{path!r} was not fitted on the calibration split (split={info.get('split')!r}).")
+    if info.get("mode") == "mock" and eval_mode != "mock":
+        print(f"warning: {path} was calibrated on MOCK data, not real Patram outputs.", file=sys.stderr)
+    return config
+
+
 # ------------------------------------------------------------------ plots
 
 
@@ -358,6 +500,26 @@ def format_report(result: Dict[str, Any]) -> str:
             f"ASR = injected documents where the attacker's value was accepted. "
             f"{inj['injection_docs']} injected documents, injected text reached Pass 1 in {inj['injection_leaks']}."
         )
+    po = result.get("po_variance")
+    if po and po["paired_docs"]:
+        lines.append(
+            f"PO pairing: {po['paired_docs']} paired documents, {po['docs_with_variance']} with a business variance: "
+            f"{po['variance_detected']} detected, {po['missed']} missed, {po['false_alarms']} false alarms "
+            f"(warnings only; {po['escalated_fields']} fields escalated to review)"
+        )
+    cal = result.get("calibration")
+    if cal:
+        sel = cal["selected"]
+        lines += [
+            "",
+            f"CALIBRATION (split=calibration, target SER <= {cal['target_silent_error_rate']:.1%}, coverage floor {cal['min_coverage']:.0%})",
+            f"selected t_review={sel['t_review']:.2f}: SER {_fmt(sel['silent_error_rate'])} "
+            f"(95% upper bound {_fmt(sel['ser_upper_95'])} on {sel['accepted']} accepted fields), "
+            f"coverage {_fmt(sel['coverage'])}, review {_fmt(sel['human_review_share'])}",
+        ]
+        lines.append(("WARNING: " + cal["warning"]) if cal["warning"] else "target met")
+        if cal.get("written_to"):
+            lines.append(f"frozen thresholds written to {cal['written_to']}")
     lines += ["", "SILENT ERROR RATE / COVERAGE BY CONDITION"]
     tiers = list(result["tiers"])
     lines.append(f"{'condition':<28}" + "".join(f"{t + ' SER':>12}{t + ' cov':>11}" for t in tiers))
@@ -382,9 +544,16 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             "the test split needs frozen thresholds: pass --thresholds <calibration.json>, "
             "or --frozen-defaults to use the untuned defaults. Never tune on test."
         )
-    config = Config.from_file(args.thresholds) if args.thresholds else Config()
-    if args.crop_dir:
-        config = dataclasses.replace(config, crop_dir=args.crop_dir)
+    if args.calibrate and args.split != "calibration":
+        raise EvalError("--calibrate only works on the calibration split (never fit thresholds on dev or test)")
+    if args.calibrate and args.thresholds:
+        raise EvalError("--calibrate selects thresholds, so it cannot be combined with --thresholds")
+    config = Config()
+
+    def with_crop_dir(cfg: Config) -> Config:  # crop_dir is a local path, not a calibrated setting
+        return dataclasses.replace(cfg, crop_dir=args.crop_dir) if args.crop_dir else cfg
+
+    config = with_crop_dir(config)
 
     try:
         docs = select_docs(load_manifest(args.dataset, args.split), args.fast)
@@ -394,7 +563,12 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
     if args.from_cache:
         cache = load_cache(args.from_cache, config)
         preds, mode = cache["preds"], cache["meta"]["mode"]
+        if args.thresholds:
+            config = with_crop_dir(load_thresholds(args.thresholds, args.split, mode))
+            cache = load_cache(args.from_cache, config)  # settings must also match the frozen config
     else:
+        if args.thresholds:
+            config = with_crop_dir(load_thresholds(args.thresholds, args.split, args.mode))
         mode = args.mode
         preds = collect_predictions(docs, args.dataset, mode, args.seed, config)
         if args.cache_preds:
@@ -417,6 +591,15 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
     tiers = evaluate(docs, preds, config)
     stats = [decide(preds[d["doc_id"]], config, DEFAULT_PACKS, "full", d.get("po"))["stats"] for d in docs]
     rereads_missing = sum(st["rereads_missing"] for st in stats)
+    calibration = None
+    if args.calibrate:
+        calibration = calibrate(docs, preds, config, args.target_ser, args.min_coverage)
+        context = {"split": args.split, "docs": len(docs), "fast": bool(args.fast), "mode": mode,
+                   "settings_hash": settings_hash(config)}
+        write_calibration(args.calibration_out, calibration, config, context)
+        calibration["written_to"] = args.calibration_out
+        if calibration["warning"]:
+            print("WARNING: " + calibration["warning"], file=sys.stderr)
     return {
         "meta": {
             "split": args.split,
@@ -431,6 +614,8 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         },
         "tiers": tiers,
         "curves": compute_curves(docs, preds, config),
+        "po_variance": po_variance_report(docs, preds, config),
+        "calibration": calibration,
     }
 
 
@@ -443,7 +628,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--from-cache", metavar="FILE", help="score cached outputs; never loads the model")
     p.add_argument("--fast", action="store_true", help=f"first {FAST_PER_CONDITION} documents per condition")
     p.add_argument("--seed", type=int, default=0, help="mock seed")
-    p.add_argument("--thresholds", metavar="FILE", help="frozen config/calibration JSON")
+    p.add_argument("--thresholds", metavar="FILE", help="frozen thresholds JSON (config/calibrated_thresholds.json)")
+    p.add_argument("--calibrate", action="store_true",
+                   help="choose t_review on the calibration split and write --calibration-out")
+    p.add_argument("--calibration-out", metavar="FILE", default=DEFAULT_CALIBRATION_OUT)
+    p.add_argument("--target-ser", type=float, default=CAL_TARGET_SER, help="target Silent Error Rate (default 0.01)")
+    p.add_argument("--min-coverage", type=float, default=CAL_MIN_COVERAGE, help="coverage floor for the fallback (default 0.5)")
     p.add_argument("--frozen-defaults", action="store_true", help="allow the test split with untuned defaults")
     p.add_argument("--out", metavar="FILE", help="write results JSON to FILE")
     p.add_argument("--plots-dir", metavar="DIR", help="write risk_coverage.png and accuracy_vs_review.png to DIR")

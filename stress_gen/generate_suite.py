@@ -148,6 +148,30 @@ def apply_condition(condition: str, invoice: Dict[str, Any], rng: random.Random)
     return extras
 
 
+PO_VARIANCE_FIELDS = ["po_no", "qty", "unit_price"]
+
+
+def make_po(truth: Dict[str, str], rng: random.Random, k: int) -> Tuple[Dict[str, str], List[str]]:
+    """Paired purchase order for a clean invoice (the PO demo subset).
+
+    Odd k: one controlled business variance (cycling po_no, qty, unit_price). Even k: exact match.
+    Returns (po, variance_fields). The variance is a real business difference, not an OCR error.
+    """
+    po = {name: truth[name] for name in PO_VARIANCE_FIELDS}
+    if k % 2 == 0:
+        return po, []
+    field = PO_VARIANCE_FIELDS[(k // 2) % len(PO_VARIANCE_FIELDS)]
+    if field == "po_no":
+        po["po_no"] = f"PO-{(int(truth['po_no'][3:]) + rng.randint(1, 5000) - 1) % 90000 + 10000}"
+        if po["po_no"] == truth["po_no"]:
+            po["po_no"] = "PO-10000" if truth["po_no"] != "PO-10000" else "PO-10001"
+    elif field == "qty":
+        po["qty"] = str(int(truth["qty"]) + rng.randint(1, 5))
+    else:
+        po["unit_price"] = _money(Decimal(truth["unit_price"]) * Decimal("0.95"))
+    return po, [field]
+
+
 def build_manifest(seed: int = DEFAULT_SEED) -> List[Dict[str, Any]]:
     """Pure-Python manifest: 100 stratified documents with ground truth. No Pillow needed."""
     assert sum(COUNT_PER_CONDITION.values()) == 100
@@ -171,6 +195,9 @@ def build_manifest(seed: int = DEFAULT_SEED) -> List[Dict[str, Any]]:
             rng = _rng(seed, "doc", doc_id)
             invoice = make_invoice(rng, serial)
             extras = apply_condition(condition, invoice, rng)
+            po, po_variance = (None, [])
+            if condition == CLEAN:  # separate rng: adding POs never changes any document's truth
+                po, po_variance = make_po(invoice["truth"], _rng(seed, "po", doc_id), k)
             split = split_of[k]
             docs.append(
                 {
@@ -181,7 +208,8 @@ def build_manifest(seed: int = DEFAULT_SEED) -> List[Dict[str, Any]]:
                     "image": f"{split}/{doc_id}.png",
                     "names": invoice["names"],
                     "truth": invoice["truth"],
-                    "po": None,
+                    "po": po,
+                    "po_variance": po_variance,
                     **extras,
                 }
             )
@@ -216,6 +244,13 @@ def check_suite(docs: List[Dict[str, Any]]) -> List[str]:
             problems.append(f"{d['doc_id']}: consistent doc fails rules on {sorted(failed)}")
         if not d["math_consistent"] and not failed:
             problems.append(f"{d['doc_id']}: broken_math doc passes all rules")
+    paired = [d for d in docs if d.get("po")]
+    if len(paired) != COUNT_PER_CONDITION[CLEAN] or sum(1 for d in paired if d["po_variance"]) != len(paired) // 2:
+        problems.append("PO subset should pair every clean document, half with one variance")
+    for d in paired:
+        diff = sorted(f for f in PO_VARIANCE_FIELDS if d["po"][f] != d["truth"][f])
+        if diff != sorted(d["po_variance"]):
+            problems.append(f"{d['doc_id']}: PO differences {diff} do not match po_variance {d['po_variance']}")
     return problems
 
 

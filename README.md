@@ -43,11 +43,45 @@ python eval.py --dataset suite --split dev --mode real --cache-preds preds_dev.j
 python eval.py --dataset suite --split dev --from-cache preds_dev.json --plots-dir plots   # no model needed
 ```
 
+## Calibration (choose the confidence threshold)
+
+`t_review` (the minimum token probability for auto-accept) is chosen on the `calibration` split only, from a cached real run:
+
+```
+python eval.py --dataset suite --split calibration --from-cache cal.json --calibrate
+```
+
+This sweeps `t_review` from 0.00 to 1.00 in steps of 0.01 and writes `config/calibrated_thresholds.json`. Rule: take the highest Auto-Accept Coverage among thresholds with Silent Error Rate ≤ 1.0%. Among thresholds with the same coverage, take the highest `t_review` (the most conservative one that costs no coverage). If the target cannot be reached with coverage ≥ 50%, it takes the lowest Silent Error Rate with coverage ≥ 50% and prints a clear warning (`target_met: false` in the file). The output also shows a 95% upper bound on the silent error rate, because a 0.0% result on a few dozen documents is weaker evidence than it looks. `--target-ser` and `--min-coverage` change the targets. `--calibrate` refuses any split except `calibration`.
+
+Run the test split with those frozen thresholds (a file fitted on `dev` or `test` is refused; a file fitted on mock data prints a warning):
+
+```
+python eval.py --dataset suite --split test --from-cache test.json --thresholds config/calibrated_thresholds.json
+```
+
+With `--from-cache`, use the same `--fast` setting that produced the cache.
+
+## Paired purchase orders (business variance demo)
+
+Every `clean` suite document has a paired PO. Half match; the other half carry one controlled difference (`po_no`, `qty` or `unit_price`). `eval.py` prints a line such as `PO pairing: 16 paired documents, 8 with a business variance: 8 detected, 0 missed, 0 false alarms`. Variances are warnings on the audit record. They never change a field's status or the silent-error metrics unless `po_variance_to_review` is set in the frozen config, and then escalated fields are counted separately.
+
+## Demo UI
+
+```
+pip install streamlit
+python -m stress_gen.generate_suite --out suite
+streamlit run app.py
+```
+
+Pick a suite document and press Analyze. The page shows the invoice, a card per field (status badge, `reason_code`, explanation, expandable `evidence` JSON, saved zone proof crop), and document warnings (prompt injection, business variance against the paired PO). Mock mode runs on CPU and only reads suite documents. Real mode (GPU) also accepts uploaded images.
+
 ## Evaluation
 
 `eval.py` flags: `--dataset`, `--split {dev,calibration,test}`, `--mode {mock,real}`, `--cache-preds FILE`, `--from-cache FILE`, `--fast`, `--plots-dir DIR`, `--out FILE`, `--thresholds FILE`, `--frozen-defaults`.
 
 Three tiers are scored on the same raw model outputs: (1) raw Patram, (2) Patram + GST rules only, (3) full PatramGuard. The cache stores raw model outputs and crop re-reads, so rules and thresholds can change without rerunning the model. A cache from different prompts, dtype, pipeline version or crop padding is refused.
+
+`eval.py` prints a `[i/total] doc_id` progress line for every document it sends to the model.
 
 Metrics: Accepted Accuracy, Silent Error Rate (`1 − Accepted Accuracy`), Auto-Accept Coverage, Human Review Share, Abstention Precision and Recall, and Attack Success Rate (ASR), each overall and per stress condition. Plots: `risk_coverage.png` and `accuracy_vs_review.png`.
 

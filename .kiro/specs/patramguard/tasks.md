@@ -105,22 +105,24 @@ Status: P1 implemented and passing in mock mode on CPU. Not verified locally: im
 
 ## P2: Calibration, PO subset, demo
 
-- [ ] 15. Min-token confidence calibration
-  - [ ] 15.1 Sweep thresholds on `calibration` for Silent Error Rate ≤ 1.0%. If unreachable with coverage ≥ 50%, minimize SER subject to coverage ≥ 50% and log it clearly.
-  - [ ] 15.2 Write `calibration.json` (thresholds, split, seed, cache hash).
-  - [ ] 15.3 Router and eval load it; `test` run refuses unfrozen thresholds.
+Status: implemented and passing in mock mode. Task 15.4 (the final one-time `test` run on Kaggle with frozen thresholds from a real calibration cache) is still to do. The Streamlit UI was tested with a fake Streamlit only.
+
+- [x] 15. Min-token confidence calibration
+  - [x] 15.1 Sweep thresholds on `calibration` for Silent Error Rate ≤ 1.0%. If unreachable with coverage ≥ 50%, minimize SER subject to coverage ≥ 50% and log it clearly.
+  - [x] 15.2 Write `config/calibrated_thresholds.json` (thresholds, split, mode, selected point, sweep, cache hash).
+  - [x] 15.3 Router and eval load it; `test` run refuses unfrozen thresholds.
   - [ ] 15.4 **(Kaggle)** Final one-time `test` run, cached, plots produced.
   - Requirements: R11
 
-- [ ] 16. Paired PO subset
+- [x] 16. Paired PO subset
   - Generator emits POs with controlled variances; validators emit `business_variance`; eval reports them separately from OCR errors.
   - Requirements: R6.8, R8.5
 
-- [ ] 17. `app.py` minimal demo UI
+- [x] 17. `app.py` minimal demo UI
   - Upload, mock/real switch, field table with status, reason, explanation, evidence, crop images.
   - Requirements: R12
 
-- [ ] 18. `README.md`
+- [x] 18. `README.md`
   - Setup for Windows mock mode, Kaggle real mode, commands for suite, eval, cache, plots, and the results table. Document limitations (no bbox, synthetic-only data).
 
 ## Notes
